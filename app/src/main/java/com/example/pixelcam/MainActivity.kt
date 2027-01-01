@@ -11,6 +11,18 @@ import android.os.Bundle
 import android.provider.MediaStore
 import android.util.Range
 import android.view.*
+import android.content.Intent
+import android.hardware.Sensor
+import android.hardware.SensorEvent
+import android.hardware.SensorEventListener
+import android.hardware.SensorManager
+import android.hardware.camera2.CaptureRequest
+import android.hardware.camera2.CameraCharacteristics
+import android.view.animation.AccelerateDecelerateInterpolator
+import androidx.camera.camera2.interop.Camera2CameraInfo
+import android.net.Uri
+import android.util.Size
+import androidx.camera.camera2.interop.Camera2Interop
 import android.widget.*
 import androidx.activity.ComponentActivity
 import androidx.activity.result.contract.ActivityResultContracts
@@ -38,6 +50,25 @@ class MainActivity : ComponentActivity() {
     private var stable = false
     private var flash = ImageCapture.FLASH_MODE_OFF
 
+    private var nightAuto = true
+    private var wide = false
+    private var plainMin = 1f
+    private var dark = false
+    private lateinit var thumb: ImageView
+    private var lastUri: Uri? = null
+    private val light = object : SensorEventListener {
+        override fun onAccuracyChanged(s: Sensor?, a: Int) {}
+        override fun onSensorChanged(e: SensorEvent) {
+            val lux = e.values[0]
+            val now = if (lux < 10) true else if (lux > 30) false else dark
+            if (now != dark) { dark = now; if (!isVideo && nightAuto) bind() }
+        }
+    }
+    private val zoomSteps = listOf(0.6f, 1f, 1.5f, 2f, 5f)
+    // Photos: ultrawide below 1x, main lens from 1x to 1.9x
+    private fun zoomLimits(z: ZoomState) =
+        if (isVideo) z.minZoomRatio to z.maxZoomRatio
+        else z.minZoomRatio to minOf(1.9f, z.maxZoomRatio)
     private lateinit var status: TextView
     private lateinit var shutter: View
     private val chips = mutableMapOf<String, TextView>()
@@ -78,16 +109,33 @@ class MainActivity : ComponentActivity() {
 
         val top = row(
             chip("flash", "Flash Off") { toggleFlash() },
+            chip("night", "Night Auto") { nightAuto = !nightAuto; bind() },
             chip("res", "4K") { uhd = !uhd; bind() },
             chip("fps", "60") { fps = if (fps == 60) 30 else 60; bind() },
             chip("stab", "Ultra Stable") { stable = !stable; bind() })
-        val zooms = row(*listOf(0.6f, 1f, 2f, 5f).map { z -> chip("z$z", "${z}×") { zoomTo(z) } }.toTypedArray())
+        val zooms = row(*zoomSteps.map { z -> chip("z$z", "${z}×") { zoomTo(z) } }.toTypedArray())
         val modes = row(
             chip("photo", "PHOTO") { isVideo = false; bind() },
             chip("video", "VIDEO") { isVideo = true; bind() })
+        thumb = ImageView(this).apply {
+            scaleType = ImageView.ScaleType.CENTER_CROP
+            background = round(Color.rgb(44, 44, 46), 30)
+            outlineProvider = object : ViewOutlineProvider() {
+                override fun getOutline(v: View, o: android.graphics.Outline) = o.setOval(0, 0, v.width, v.height)
+            }
+            clipToOutline = true
+            setOnClickListener {
+                lastUri?.let {
+                    runCatching { startActivity(Intent(Intent.ACTION_VIEW)
+                        .setDataAndType(it, contentResolver.getType(it))
+                        .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)) }
+                }
+            }
+        }
         val controls = FrameLayout(this).apply {
+            addView(thumb, FrameLayout.LayoutParams(dp(56), dp(56), Gravity.START or Gravity.CENTER_VERTICAL).apply { marginStart = dp(24) })
             addView(shutter, FrameLayout.LayoutParams(dp(74), dp(74), Gravity.CENTER))
-            addView(chip("flip", "⟲ Flip") { front = !front; bind() },
+            addView(chip("flip", "⟲ Flip") { front = !front; wide = false; bind() },
                 FrameLayout.LayoutParams(-2, -2, Gravity.END or Gravity.CENTER_VERTICAL).apply { marginEnd = dp(24) })
         }
         setContentView(LinearLayout(this).apply {
@@ -97,6 +145,7 @@ class MainActivity : ComponentActivity() {
             addView(zooms); addView(modes); addView(controls, LinearLayout.LayoutParams(-1, dp(100)))
         })
         gestures()
+        getPreferences(MODE_PRIVATE).getString("last", null)?.let { showThumb(Uri.parse(it)) }
         object : OrientationEventListener(this) {
             override fun onOrientationChanged(o: Int) {
                 if (o < 0) return
@@ -124,63 +173,124 @@ class MainActivity : ComponentActivity() {
         provider.unbindAll(); photo = null; video = null
         var selector = if (front) CameraSelector.DEFAULT_FRONT_CAMERA else CameraSelector.DEFAULT_BACK_CAMERA
         var note = ""
+        plainMin = runCatching { provider.getCameraInfo(selector).zoomState.value?.minZoomRatio }.getOrNull() ?: 1f
         try {
             val info = provider.getCameraInfo(selector)
             val p = Preview.Builder()
             if (isVideo) {
+                // Higher bitrate for clean 4K30
                 val quality = if (uhd) Quality.UHD else Quality.FHD
-                val recorder = Recorder.Builder().setQualitySelector(
-                    QualitySelector.from(quality, FallbackStrategy.higherQualityOrLowerThan(quality))).build()
+                val builder = Recorder.Builder().setQualitySelector(
+                    QualitySelector.from(quality, FallbackStrategy.higherQualityOrLowerThan(quality)))
+                if (uhd && fps == 30) builder.setTargetVideoEncodingBitRate(55_000_000)
+                val recorder = builder.build()
                 val v = VideoCapture.Builder(recorder)
                 val has60 = info.supportedFrameRateRanges.any { it.upper >= 60 }
                 val rate = if (fps == 60 && has60) 60 else 30
                 v.setTargetFrameRate(Range(rate, rate))
                 val canStab = Recorder.getVideoCapabilities(info).isStabilizationSupported
                 val canPreviewStab = Preview.getPreviewCapabilities(info).isStabilizationSupported
-                if (stable && canPreviewStab) p.setPreviewStabilizationEnabled(true)
-                else if (stable && canStab) v.setVideoStabilizationEnabled(true)
+                val steady = stable || (uhd && rate == 30)
+                if (steady && canPreviewStab) p.setPreviewStabilizationEnabled(true)
+                else if (steady && canStab) v.setVideoStabilizationEnabled(true)
                 note = "Requested ${if (uhd) "4K" else "1080p"} $rate fps" +
-                    if (stable) (if (canStab || canPreviewStab) " · stabilised" else " · no stabilisation") else ""
+                    if (steady) (if (canStab || canPreviewStab) " · stabilised" else " · no stabilisation") else ""
                 video = v.build()
                 val pv = p.build().also { it.surfaceProvider = preview.surfaceProvider }
                 camera = provider.bindToLifecycle(this, selector, pv, video)
             } else {
                 // Use the phone maker's computational photography when exposed
-                val mode = listOf(ExtensionMode.AUTO, ExtensionMode.HDR)
+                val night = nightAuto && dark
+                val wanted = if (night) listOf(ExtensionMode.NIGHT, ExtensionMode.AUTO, ExtensionMode.HDR)
+                    else listOf(ExtensionMode.AUTO, ExtensionMode.HDR)
+                val mode = wanted
                     .firstOrNull { extensions?.isExtensionAvailable(selector, it) == true }
                 if (mode != null) selector = extensions!!.getExtensionEnabledCameraSelector(selector, mode)
-                note = if (mode != null) "HDR processing on" else "Max quality"
-                photo = ImageCapture.Builder().setCaptureMode(ImageCapture.CAPTURE_MODE_MAXIMIZE_QUALITY)
-                    .setJpegQuality(98).setFlashMode(flash).build()
+                note = when {
+                    mode == ExtensionMode.NIGHT -> "Night mode · hold still"
+                    night -> "Low light · hold still"
+                    mode != null -> "HDR processing on"
+                    else -> "Max quality"
+                }
+                val still = ImageCapture.Builder().setCaptureMode(ImageCapture.CAPTURE_MODE_MAXIMIZE_QUALITY)
+                    .setJpegQuality(98).setFlashMode(flash)
+                // Without a vendor night mode, allow longer exposures in the dark
+                if (night && mode != ExtensionMode.NIGHT) {
+                    info.supportedFrameRateRanges.filter { it.upper == 30 }.minByOrNull { it.lower }?.let {
+                        Camera2Interop.Extender(p).setCaptureRequestOption(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, it)
+                    }
+                    Camera2Interop.Extender(still).setCaptureRequestOption(
+                        CaptureRequest.NOISE_REDUCTION_MODE, CaptureRequest.NOISE_REDUCTION_MODE_HIGH_QUALITY)
+                }
+                photo = still.build()
                 val pv = p.build().also { it.surfaceProvider = preview.surfaceProvider }
                 camera = provider.bindToLifecycle(this, selector, pv, photo)
+                // Drop a vendor mode that would block the ultrawide (night mode stays until 0.6x is picked)
+                val lost = (camera?.cameraInfo?.zoomState?.value?.minZoomRatio ?: 1f) > plainMin + 0.05f
+                if (mode != null && lost && (mode != ExtensionMode.NIGHT || wide)) {
+                    provider.unbindAll()
+                    val base = if (front) CameraSelector.DEFAULT_FRONT_CAMERA else CameraSelector.DEFAULT_BACK_CAMERA
+                    val plainPreview = Preview.Builder()
+                    val plain = ImageCapture.Builder().setCaptureMode(ImageCapture.CAPTURE_MODE_MAXIMIZE_QUALITY)
+                        .setJpegQuality(98).setFlashMode(flash)
+                    tune(Camera2Interop.Extender(plain), info)
+                    tune(Camera2Interop.Extender(plainPreview), info)
+                    photo = plain.build()
+                    val view = plainPreview.build().also { it.surfaceProvider = preview.surfaceProvider }
+                    camera = provider.bindToLifecycle(this, base, view, photo)
+                    note = if (night) "Low light · hold still" else "High quality"
+                }
             }
         } catch (e: Exception) { note = "This mode isn't supported. Try 1080p, 30 fps or stability off" }
         status.text = note
         refresh()
     }
 
+    // High quality noise, detail, tone and lens-distortion processing, where supported
+    private fun <T> tune(x: Camera2Interop.Extender<T>, info: CameraInfo) {
+        val c = Camera2CameraInfo.from(info)
+        fun set(key: CaptureRequest.Key<Int>, modes: CameraCharacteristics.Key<IntArray>) {
+            if (c.getCameraCharacteristic(modes)?.contains(2) == true) x.setCaptureRequestOption(key, 2)
+        }
+        set(CaptureRequest.NOISE_REDUCTION_MODE, CameraCharacteristics.NOISE_REDUCTION_AVAILABLE_NOISE_REDUCTION_MODES)
+        set(CaptureRequest.EDGE_MODE, CameraCharacteristics.EDGE_AVAILABLE_EDGE_MODES)
+        set(CaptureRequest.TONEMAP_MODE, CameraCharacteristics.TONEMAP_AVAILABLE_TONE_MAP_MODES)
+        set(CaptureRequest.DISTORTION_CORRECTION_MODE, CameraCharacteristics.DISTORTION_CORRECTION_AVAILABLE_MODES)
+    }
+
     private fun refresh() {
         chips["photo"]?.setTextColor(if (isVideo) Color.WHITE else yellow)
         chips["video"]?.setTextColor(if (isVideo) yellow else Color.WHITE)
+        chips["night"]?.text = if (nightAuto) "Night Auto" else "Night Off"
+        chips["night"]?.visibility = if (isVideo) View.GONE else View.VISIBLE
         chips["res"]?.text = if (uhd) "4K" else "HD"
         chips["fps"]?.text = "$fps"
         chips["stab"]?.setTextColor(if (stable) yellow else Color.WHITE)
         listOf("res", "fps", "stab").forEach { chips[it]?.visibility = if (isVideo) View.VISIBLE else View.GONE }
         val z = camera?.cameraInfo?.zoomState?.value
-        listOf(0.6f, 1f, 2f, 5f).forEach {
-            chips["z$it"]?.visibility = if (z != null && it >= z.minZoomRatio - 0.05f && it <= z.maxZoomRatio) View.VISIBLE else View.GONE
+        zoomSteps.forEach {
+            val l = z?.let(::zoomLimits)
+            chips["z$it"]?.visibility = if (l != null && (if (it < 1f) plainMin < 0.95f else it <= l.second)) View.VISIBLE else View.GONE
         }
         shutter.background = round(if (isVideo) Color.rgb(255, 59, 48) else Color.WHITE, if (recording != null) 14 else 40, 4)
     }
 
     private fun zoomTo(target: Float) {
+        val current = camera?.cameraInfo?.zoomState?.value ?: return
+        if (!isVideo) {
+            val needWide = target < 1f
+            val blocked = needWide && current.minZoomRatio > plainMin + 0.05f
+            if (blocked || (wide && !needWide)) { wide = needWide; bind() }
+            else wide = needWide
+        }
         val c = camera ?: return
         val z = c.cameraInfo.zoomState.value ?: return
         zoomAnim?.cancel()
-        zoomAnim = ValueAnimator.ofFloat(z.zoomRatio, target.coerceIn(z.minZoomRatio, z.maxZoomRatio)).apply {
-            duration = 350
-            addUpdateListener { c.cameraControl.setZoomRatio(it.animatedValue as Float) }
+        zoomAnim = ValueAnimator.ofFloat(kotlin.math.ln(z.zoomRatio),
+            kotlin.math.ln(target.coerceIn(zoomLimits(z).first, zoomLimits(z).second))).apply {
+            duration = 450
+            interpolator = AccelerateDecelerateInterpolator()
+            addUpdateListener { c.cameraControl.setZoomRatio(kotlin.math.exp(it.animatedValue as Float)) }
             start()
         }
     }
@@ -190,7 +300,7 @@ class MainActivity : ComponentActivity() {
             override fun onScale(d: ScaleGestureDetector): Boolean {
                 val z = camera?.cameraInfo?.zoomState?.value ?: return true
                 zoomAnim?.cancel()
-                camera?.cameraControl?.setZoomRatio((z.zoomRatio * d.scaleFactor).coerceIn(z.minZoomRatio, z.maxZoomRatio))
+                camera?.cameraControl?.setZoomRatio((z.zoomRatio * d.scaleFactor).coerceIn(zoomLimits(z).first, zoomLimits(z).second))
                 return true
             }
         })
@@ -223,7 +333,7 @@ class MainActivity : ComponentActivity() {
             MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values("image/jpeg", "DCIM")).build()
         status.text = "Hold still…"
         photo?.takePicture(options, mainExecutor, object : ImageCapture.OnImageSavedCallback {
-            override fun onImageSaved(r: ImageCapture.OutputFileResults) { status.text = "Photo saved" }
+            override fun onImageSaved(r: ImageCapture.OutputFileResults) { status.text = "Photo saved"; r.savedUri?.let(::showThumb) }
             override fun onError(e: ImageCaptureException) { status.text = "Capture failed: ${e.message}" }
         })
     }
@@ -242,12 +352,36 @@ class MainActivity : ComponentActivity() {
             }
             if (e is VideoRecordEvent.Finalize) {
                 recording = null
+                if (!e.hasError()) showThumb(e.outputResults.outputUri)
                 status.text = if (e.hasError()) "Recording error ${e.error}" else "Video saved"
                 refresh()
             }
         }
         if (flash == ImageCapture.FLASH_MODE_ON) camera?.cameraControl?.enableTorch(true)
         refresh()
+    }
+
+    private fun showThumb(uri: Uri) {
+        Thread {
+            val bmp = runCatching { contentResolver.loadThumbnail(uri, Size(256, 256), null) }.getOrNull()
+            runOnUiThread {
+                if (bmp != null) {
+                    lastUri = uri; thumb.setImageBitmap(bmp)
+                    getPreferences(MODE_PRIVATE).edit().putString("last", uri.toString()).apply()
+                }
+            }
+        }.start()
+    }
+
+    override fun onResume() {
+        super.onResume()
+        val sm = getSystemService(SensorManager::class.java)
+        sm.getDefaultSensor(Sensor.TYPE_LIGHT)?.let { sm.registerListener(light, it, SensorManager.SENSOR_DELAY_NORMAL) }
+    }
+
+    override fun onPause() {
+        getSystemService(SensorManager::class.java).unregisterListener(light)
+        super.onPause()
     }
 
     override fun onStop() { recording?.stop(); super.onStop() }
