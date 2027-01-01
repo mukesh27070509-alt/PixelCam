@@ -80,7 +80,7 @@ class MainActivity : ComponentActivity() {
         override fun onSensorChanged(e: SensorEvent) {
             val lux = e.values[0]
             val now = if (lux < 10) true else if (lux > 30) false else dark
-            if (now != dark) { dark = now; if (!isVideo && nightAuto && !manualFocus && !busy && !aeLock && editing.isEmpty()) bind() }
+            if (now != dark) { dark = now; if (recording == null && nightAuto && !manualFocus && !busy && !aeLock && editing.isEmpty()) bind() }
         }
     }
     private val zoomSteps = listOf(0.6f, 1f, 1.5f, 2f, 5f)
@@ -264,12 +264,22 @@ class MainActivity : ComponentActivity() {
                 val builder = Recorder.Builder()
                     .setAspectRatio(if (ratio == 1 || ratio == 4) AspectRatio.RATIO_16_9 else AspectRatio.RATIO_4_3).setQualitySelector(
                     QualitySelector.from(quality, FallbackStrategy.higherQualityOrLowerThan(quality)))
-                if (uhd && fps == 30) builder.setTargetVideoEncodingBitRate(55_000_000)
+                // Extra bitrate stops noise turning into blocks
+                if (nightAuto && dark) builder.setTargetVideoEncodingBitRate(if (uhd) 60_000_000 else 24_000_000)
+                else if (uhd && fps == 30) builder.setTargetVideoEncodingBitRate(55_000_000)
                 val recorder = builder.build()
                 val v = VideoCapture.Builder(recorder)
                 val has60 = info.supportedFrameRateRanges.any { it.upper >= 60 }
-                val rate = if (fps == 60 && has60) 60 else 30
-                v.setTargetFrameRate(Range(rate, rate))
+                // In the dark: 30 fps at most, and let exposure lengthen down to about 24 fps
+                val lowLight = nightAuto && dark
+                val rate = if (fps == 60 && has60 && !lowLight) 60 else 30
+                val slow = info.supportedFrameRateRanges
+                    .filter { it.upper == 30 && it.lower in 15..24 }.maxByOrNull { it.lower }
+                v.setTargetFrameRate(if (lowLight && slow != null) slow else Range(rate, rate))
+                if (lowLight) {
+                    tune(Camera2Interop.Extender(v), info)
+                    tune(Camera2Interop.Extender(p), info)
+                }
                 val canStab = Recorder.getVideoCapabilities(info).isStabilizationSupported
                 val canPreviewStab = Preview.getPreviewCapabilities(info).isStabilizationSupported
                 // Stabilise the viewfinder too, so it matches the saved clip
@@ -278,6 +288,7 @@ class MainActivity : ComponentActivity() {
                 else if (steady && canStab) v.setVideoStabilizationEnabled(true)
                 note = "Requested ${if (uhd) "4K" else "1080p"} $rate fps" +
                     if (steady) (if (canStab || canPreviewStab) " · stabilised" else " · no stabilisation") else ""
+                if (lowLight) note = "Low-light video · " + note
                 video = v.build()
                 val pv = p.build().also { it.surfaceProvider = preview.surfaceProvider }
                 camera = bindGroup(selector, pv, video!!)
@@ -356,7 +367,7 @@ class MainActivity : ComponentActivity() {
     private fun refresh() {
         select("photo", !isVideo); select("video", isVideo)
         chips["night"]?.text = if (nightAuto) "Night Auto" else "Night Off"
-        chips["night"]?.visibility = if (isVideo) View.GONE else View.VISIBLE
+        chips["night"]?.visibility = View.VISIBLE
         chips["res"]?.text = if (uhd) "4K" else "HD"
         chips["fps"]?.text = "$fps"
         select("stab", stable)
