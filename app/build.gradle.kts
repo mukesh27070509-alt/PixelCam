@@ -10,4 +10,5 @@ dependencies {
     val cx = "1.4.2"
     listOf("core", "camera2", "lifecycle", "video", "view", "extensions").forEach { implementation("androidx.camera:camera-$it:$cx") }
     implementation("androidx.activity:activity-ktx:1.9.3")
+    implementation("androidx.dynamicanimation:dynamicanimation:1.0.0")
 }

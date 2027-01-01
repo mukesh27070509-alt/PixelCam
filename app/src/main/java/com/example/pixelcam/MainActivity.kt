@@ -2,7 +2,6 @@ package com.example.pixelcam
 
 import android.Manifest.permission.CAMERA
 import android.Manifest.permission.RECORD_AUDIO
-import android.animation.ValueAnimator
 import android.content.ContentValues
 import android.content.pm.PackageManager
 import android.graphics.Color
@@ -18,7 +17,11 @@ import android.hardware.SensorEventListener
 import android.hardware.SensorManager
 import android.hardware.camera2.CaptureRequest
 import android.hardware.camera2.CameraCharacteristics
-import android.view.animation.AccelerateDecelerateInterpolator
+import android.graphics.ImageFormat
+import androidx.dynamicanimation.animation.*
+import androidx.camera.camera2.interop.Camera2CameraControl
+import androidx.camera.camera2.interop.CaptureRequestOptions
+import androidx.camera.core.resolutionselector.*
 import androidx.camera.camera2.interop.Camera2CameraInfo
 import android.net.Uri
 import android.util.Size
@@ -41,7 +44,11 @@ class MainActivity : ComponentActivity() {
     private var photo: ImageCapture? = null
     private var video: VideoCapture<Recorder>? = null
     private var recording: Recording? = null
-    private var zoomAnim: ValueAnimator? = null
+    private var zoomAnim: SpringAnimation? = null
+    private lateinit var panel: LinearLayout
+    private lateinit var slider: SeekBar
+    private var editing = ""
+    private var manualFocus = false
 
     private var isVideo = false
     private var front = false
@@ -65,7 +72,7 @@ class MainActivity : ComponentActivity() {
         override fun onSensorChanged(e: SensorEvent) {
             val lux = e.values[0]
             val now = if (lux < 10) true else if (lux > 30) false else dark
-            if (now != dark) { dark = now; if (!isVideo && nightAuto) bind() }
+            if (now != dark) { dark = now; if (!isVideo && nightAuto && !manualFocus && editing.isEmpty()) bind() }
         }
     }
     private val zoomSteps = listOf(0.6f, 1f, 1.5f, 2f, 5f)
@@ -86,7 +93,8 @@ class MainActivity : ComponentActivity() {
     private fun chip(key: String, text: String, onTap: () -> Unit) = TextView(this).apply {
         this.text = text; textSize = 13f; setTextColor(Color.WHITE); gravity = Gravity.CENTER
         setPadding(dp(14), dp(8), dp(14), dp(8)); background = round(Color.argb(150, 44, 44, 46), 20)
-        setOnClickListener { if (recording == null || key.startsWith("z")) onTap() }
+        setOnClickListener { if (recording == null || key.startsWith("z") || key == "focus" || key == "ev") onTap() }
+        springPress(this)
         chips[key] = this
     }
     private fun row(vararg v: View) = LinearLayout(this).apply {
@@ -117,6 +125,23 @@ class MainActivity : ComponentActivity() {
             chip("res", "4K") { uhd = !uhd; bind() },
             chip("fps", "60") { fps = if (fps == 60) 30 else 60; bind() },
             chip("stab", "Ultra Stable") { stable = !stable; bind() })
+        val manual = row(
+            chip("focus", "Focus Auto") { openPanel("focus") },
+            chip("ev", "Exposure Auto") { openPanel("ev") })
+        slider = SeekBar(this).apply {
+            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                override fun onProgressChanged(s: SeekBar, v: Int, user: Boolean) { if (user) adjust(v) }
+                override fun onStartTrackingTouch(s: SeekBar) {}
+                override fun onStopTrackingTouch(s: SeekBar) {}
+            })
+        }
+        panel = LinearLayout(this).apply {
+            visibility = View.GONE; gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(8), dp(4), dp(8), dp(4)); background = round(Color.argb(160, 0, 0, 0), 24)
+            addView(slider, LinearLayout.LayoutParams(0, dp(48), 1f))
+            addView(chip("auto", "Auto") { if (editing == "focus") autoFocus() else autoExposure() })
+        }
+        springPress(shutter)
         val zooms = row(*zoomSteps.map { z -> chip("z$z", "$z".removeSuffix(".0")) { zoomTo(z) } }.toTypedArray())
         zoomSteps.forEach { chips["z$it"]?.apply { minWidth = dp(40); minHeight = dp(40); setPadding(0, 0, 0, 0) } }
         freeze = ImageView(this).apply { scaleType = ImageView.ScaleType.FIT_CENTER; visibility = View.GONE }
@@ -132,6 +157,8 @@ class MainActivity : ComponentActivity() {
             addView(preview, FrameLayout.LayoutParams(-1, -1))
             addView(freeze, FrameLayout.LayoutParams(-1, -1))
             addView(dial, FrameLayout.LayoutParams(-1, dp(200), Gravity.BOTTOM))
+            addView(panel, FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM).apply {
+                bottomMargin = dp(64); marginStart = dp(16); marginEnd = dp(16) })
             addView(zooms, FrameLayout.LayoutParams(-2, -2, Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL))
         }
         val flip = chip("flip", "⟲") { front = !front; wide = false; bind() }.apply { textSize = 24f; setPadding(0, 0, 0, 0) }
@@ -162,7 +189,7 @@ class MainActivity : ComponentActivity() {
         setContentView(LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL; setBackgroundColor(Color.BLACK); fitsSystemWindows = true
             gravity = Gravity.CENTER_HORIZONTAL
-            addView(top); addView(status)
+            addView(top); addView(manual); addView(status)
             addView(stage, LinearLayout.LayoutParams(-1, 0, 1f))
             addView(controls, LinearLayout.LayoutParams(-1, dp(112)))
             addView(modes, LinearLayout.LayoutParams(-2, -2).apply { bottomMargin = dp(12) })
@@ -216,7 +243,8 @@ class MainActivity : ComponentActivity() {
                 v.setTargetFrameRate(Range(rate, rate))
                 val canStab = Recorder.getVideoCapabilities(info).isStabilizationSupported
                 val canPreviewStab = Preview.getPreviewCapabilities(info).isStabilizationSupported
-                val steady = stable || (uhd && rate == 30)
+                // Stabilise the viewfinder too, so it matches the saved clip
+                val steady = stable || rate == 30
                 if (steady && canPreviewStab) p.setPreviewStabilizationEnabled(true)
                 else if (steady && canStab) v.setVideoStabilizationEnabled(true)
                 note = "Requested ${if (uhd) "4K" else "1080p"} $rate fps" +
@@ -238,8 +266,7 @@ class MainActivity : ComponentActivity() {
                     mode != null -> "HDR processing on"
                     else -> "Max quality"
                 }
-                val still = ImageCapture.Builder().setCaptureMode(ImageCapture.CAPTURE_MODE_MAXIMIZE_QUALITY)
-                    .setJpegQuality(98).setFlashMode(flash)
+                val still = stillBuilder()
                 // Without a vendor night mode, allow longer exposures in the dark
                 if (night && mode != ExtensionMode.NIGHT) {
                     info.supportedFrameRateRanges.filter { it.upper == 30 }.minByOrNull { it.lower }?.let {
@@ -257,12 +284,15 @@ class MainActivity : ComponentActivity() {
                 camera = provider.bindToLifecycle(this, selector, pv, photo)
                 // Drop a vendor mode that would block the ultrawide (night mode stays until 0.6x is picked)
                 val lost = (camera?.cameraInfo?.zoomState?.value?.minZoomRatio ?: 1f) > plainMin + 0.05f
-                if (mode != null && lost && (mode != ExtensionMode.NIGHT || wide)) {
+                // Also drop it if it would save a much smaller picture than the sensor offers
+                val got = photo?.resolutionInfo?.resolution?.let { it.width.toLong() * it.height } ?: 0L
+                val small = got > 0 && got < maxPixels(info) * 8 / 10
+                if (mode != null && ((lost && (mode != ExtensionMode.NIGHT || wide)) ||
+                        (small && mode != ExtensionMode.NIGHT))) {
                     provider.unbindAll()
                     val base = if (front) CameraSelector.DEFAULT_FRONT_CAMERA else CameraSelector.DEFAULT_BACK_CAMERA
                     val plainPreview = Preview.Builder()
-                    val plain = ImageCapture.Builder().setCaptureMode(ImageCapture.CAPTURE_MODE_MAXIMIZE_QUALITY)
-                        .setJpegQuality(98).setFlashMode(flash)
+                    val plain = stillBuilder()
                     tune(Camera2Interop.Extender(plain), info)
                     tune(Camera2Interop.Extender(plainPreview), info)
                     photo = plain.build()
@@ -273,6 +303,8 @@ class MainActivity : ComponentActivity() {
             }
         } catch (e: Exception) { note = "This mode isn't supported. Try 1080p, 30 fps or stability off" }
         status.text = note
+        manualFocus = false; editing = ""; panel.visibility = View.GONE
+        chips["focus"]?.text = "Focus Auto"; chips["ev"]?.text = "Exposure Auto"
         camera?.cameraInfo?.zoomState?.observe(this) { showZoom(it) }
         refresh()
     }
@@ -321,7 +353,12 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun showDial() {
-        dial.visibility = View.VISIBLE
+        if (dial.visibility != View.VISIBLE) {
+            dial.visibility = View.VISIBLE; dial.scaleX = 0.8f; dial.scaleY = 0.8f
+            dial.pivotX = dial.width / 2f; dial.pivotY = dp(200).toFloat()
+            spring(dial, DynamicAnimation.SCALE_X, 1f); spring(dial, DynamicAnimation.SCALE_Y, 1f)
+        }
+        panel.visibility = View.GONE; editing = ""
         dial.removeCallbacks(hideDial); dial.postDelayed(hideDial, 2500)
     }
 
@@ -348,13 +385,97 @@ class MainActivity : ComponentActivity() {
         val c = camera ?: return
         val z = c.cameraInfo.zoomState.value ?: return
         zoomAnim?.cancel()
-        zoomAnim = ValueAnimator.ofFloat(kotlin.math.ln(z.zoomRatio),
-            kotlin.math.ln(target.coerceIn(zoomLimits(z).first, zoomLimits(z).second))).apply {
-            duration = 450
-            interpolator = AccelerateDecelerateInterpolator()
-            addUpdateListener { c.cameraControl.setZoomRatio(kotlin.math.exp(it.animatedValue as Float)) }
+        // Spring on log(zoom) x1000, so each step feels even
+        val goal = kotlin.math.ln(target.coerceIn(zoomLimits(z).first, zoomLimits(z).second)) * 1000f
+        val holder = FloatValueHolder(kotlin.math.ln(z.zoomRatio) * 1000f)
+        zoomAnim = SpringAnimation(holder).apply {
+            setSpring(SpringForce(goal).setStiffness(220f).setDampingRatio(SpringForce.DAMPING_RATIO_NO_BOUNCY))
+            addUpdateListener { _, value, _ -> c.cameraControl.setZoomRatio(kotlin.math.exp(value / 1000f)) }
             start()
         }
+    }
+
+    private fun stillBuilder() = ImageCapture.Builder()
+        .setCaptureMode(ImageCapture.CAPTURE_MODE_MAXIMIZE_QUALITY)
+        .setJpegQuality(100).setFlashMode(flash)
+        .setResolutionSelector(ResolutionSelector.Builder()
+            .setAspectRatioStrategy(AspectRatioStrategy.RATIO_4_3_FALLBACK_AUTO_STRATEGY)
+            .setResolutionStrategy(ResolutionStrategy.HIGHEST_AVAILABLE_STRATEGY)
+            .setAllowedResolutionMode(ResolutionSelector.PREFER_HIGHER_RESOLUTION_OVER_CAPTURE_RATE)
+            .build())
+
+    private fun maxPixels(info: CameraInfo) = Camera2CameraInfo.from(info)
+        .getCameraCharacteristic(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
+        ?.getOutputSizes(ImageFormat.JPEG)?.maxOfOrNull { it.width.toLong() * it.height } ?: 0L
+
+    private fun spring(v: View, property: DynamicAnimation.ViewProperty, to: Float) {
+        SpringAnimation(v, property, to).apply {
+            spring.setStiffness(500f).setDampingRatio(SpringForce.DAMPING_RATIO_MEDIUM_BOUNCY)
+            start()
+        }
+    }
+
+    private fun springPress(v: View) = v.setOnTouchListener { view, e ->
+        val scale = when (e.actionMasked) {
+            MotionEvent.ACTION_DOWN -> 0.88f
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> 1f
+            else -> null
+        }
+        if (scale != null) { spring(view, DynamicAnimation.SCALE_X, scale); spring(view, DynamicAnimation.SCALE_Y, scale) }
+        false
+    }
+
+    // Focus distance in dioptres (0 = infinity) or exposure compensation
+    private fun openPanel(which: String) {
+        val c = camera ?: return
+        if (editing == which && panel.visibility == View.VISIBLE) { panel.visibility = View.GONE; editing = ""; return }
+        if (which == "focus") {
+            if (nearest(c) <= 0f) { status.text = "Manual focus isn't available on this camera"; return }
+            slider.max = 1000
+        } else {
+            val range = c.cameraInfo.exposureState.exposureCompensationRange
+            if (range.lower == range.upper) { status.text = "Exposure control isn't available"; return }
+            slider.max = range.upper - range.lower
+            slider.progress = c.cameraInfo.exposureState.exposureCompensationIndex - range.lower
+        }
+        editing = which
+        panel.visibility = View.VISIBLE; panel.translationY = dp(40).toFloat()
+        spring(panel, DynamicAnimation.TRANSLATION_Y, 0f)
+    }
+
+    private fun nearest(c: Camera) = Camera2CameraInfo.from(c.cameraInfo)
+        .getCameraCharacteristic(CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE) ?: 0f
+
+    private fun adjust(v: Int) {
+        val c = camera ?: return
+        if (editing == "focus") {
+            manualFocus = true
+            Camera2CameraControl.from(c.cameraControl).setCaptureRequestOptions(CaptureRequestOptions.Builder()
+                .setCaptureRequestOption(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_OFF)
+                .setCaptureRequestOption(CaptureRequest.LENS_FOCUS_DISTANCE, nearest(c) * v / 1000f)
+                .build())
+            chips["focus"]?.text = "Focus Manual"
+        } else {
+            val state = c.cameraInfo.exposureState
+            val index = state.exposureCompensationRange.lower + v
+            c.cameraControl.setExposureCompensationIndex(index)
+            chips["ev"]?.text = "EV %+.1f".format(index * state.exposureCompensationStep.toFloat())
+        }
+    }
+
+    private fun autoFocus() {
+        val c = camera ?: return
+        manualFocus = false
+        Camera2CameraControl.from(c.cameraControl).clearCaptureRequestOptions()
+        c.cameraControl.cancelFocusAndMetering()
+        chips["focus"]?.text = "Focus Auto"
+    }
+
+    private fun autoExposure() {
+        val c = camera ?: return
+        c.cameraControl.setExposureCompensationIndex(0)
+        slider.progress = -c.cameraInfo.exposureState.exposureCompensationRange.lower
+        chips["ev"]?.text = "Exposure Auto"
     }
 
     private fun gestures() {
@@ -369,6 +490,7 @@ class MainActivity : ComponentActivity() {
         preview.setOnTouchListener { _, e ->
             pinch.onTouchEvent(e)
             if (e.action == MotionEvent.ACTION_UP && e.eventTime - e.downTime < 200) {
+                if (manualFocus) autoFocus()
                 val point = preview.meteringPointFactory.createPoint(e.x, e.y)
                 camera?.cameraControl?.startFocusAndMetering(FocusMeteringAction.Builder(point).build())
             }
@@ -395,7 +517,9 @@ class MainActivity : ComponentActivity() {
             MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values("image/jpeg", "DCIM")).build()
         status.text = "Hold still…"
         photo?.takePicture(options, mainExecutor, object : ImageCapture.OnImageSavedCallback {
-            override fun onImageSaved(r: ImageCapture.OutputFileResults) { status.text = "Photo saved"; r.savedUri?.let(::showThumb) }
+            override fun onImageSaved(r: ImageCapture.OutputFileResults) { val size = photo?.resolutionInfo?.resolution
+                status.text = "Photo saved" + (size?.let { " · %.1f MP".format(it.width * it.height / 1e6) } ?: "")
+                r.savedUri?.let(::showThumb) }
             override fun onError(e: ImageCaptureException) { status.text = "Capture failed: ${e.message}" }
         })
     }
