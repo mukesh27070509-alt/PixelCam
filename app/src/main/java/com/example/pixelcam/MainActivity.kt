@@ -51,6 +51,10 @@ class MainActivity : ComponentActivity() {
     private var flash = ImageCapture.FLASH_MODE_OFF
 
     private var nightAuto = true
+    private lateinit var dial: ZoomDial
+    private lateinit var freeze: ImageView
+    private val hideDial = Runnable { dial.visibility = View.GONE }
+    private val accent = Color.rgb(168, 199, 250)
     private var wide = false
     private var plainMin = 1f
     private var dark = false
@@ -113,10 +117,24 @@ class MainActivity : ComponentActivity() {
             chip("res", "4K") { uhd = !uhd; bind() },
             chip("fps", "60") { fps = if (fps == 60) 30 else 60; bind() },
             chip("stab", "Ultra Stable") { stable = !stable; bind() })
-        val zooms = row(*zoomSteps.map { z -> chip("z$z", "${z}×") { zoomTo(z) } }.toTypedArray())
-        val modes = row(
-            chip("photo", "PHOTO") { isVideo = false; bind() },
-            chip("video", "VIDEO") { isVideo = true; bind() })
+        val zooms = row(*zoomSteps.map { z -> chip("z$z", "$z".removeSuffix(".0")) { zoomTo(z) } }.toTypedArray())
+        zoomSteps.forEach { chips["z$it"]?.apply { minWidth = dp(40); minHeight = dp(40); setPadding(0, 0, 0, 0) } }
+        freeze = ImageView(this).apply { scaleType = ImageView.ScaleType.FIT_CENTER; visibility = View.GONE }
+        dial = ZoomDial(this).apply {
+            visibility = View.GONE
+            onZoom = { setZoom(it); showDial() }
+        }
+        preview.previewStreamState.observe(this) {
+            if (it == PreviewView.StreamState.STREAMING)
+                freeze.animate().alpha(0f).setDuration(220).withEndAction { freeze.visibility = View.GONE }.start()
+        }
+        val stage = FrameLayout(this).apply {
+            addView(preview, FrameLayout.LayoutParams(-1, -1))
+            addView(freeze, FrameLayout.LayoutParams(-1, -1))
+            addView(dial, FrameLayout.LayoutParams(-1, dp(200), Gravity.BOTTOM))
+            addView(zooms, FrameLayout.LayoutParams(-2, -2, Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL))
+        }
+        val flip = chip("flip", "⟲") { front = !front; wide = false; bind() }.apply { textSize = 24f; setPadding(0, 0, 0, 0) }
         thumb = ImageView(this).apply {
             scaleType = ImageView.ScaleType.CENTER_CROP
             background = round(Color.rgb(44, 44, 46), 30)
@@ -132,17 +150,22 @@ class MainActivity : ComponentActivity() {
                 }
             }
         }
+        // Pixel order: flip left, shutter centre, last shot right, mode switch underneath
         val controls = FrameLayout(this).apply {
-            addView(thumb, FrameLayout.LayoutParams(dp(56), dp(56), Gravity.START or Gravity.CENTER_VERTICAL).apply { marginStart = dp(24) })
-            addView(shutter, FrameLayout.LayoutParams(dp(74), dp(74), Gravity.CENTER))
-            addView(chip("flip", "⟲ Flip") { front = !front; wide = false; bind() },
-                FrameLayout.LayoutParams(-2, -2, Gravity.END or Gravity.CENTER_VERTICAL).apply { marginEnd = dp(24) })
+            addView(flip, FrameLayout.LayoutParams(dp(60), dp(60), Gravity.START or Gravity.CENTER_VERTICAL).apply { marginStart = dp(36) })
+            addView(shutter, FrameLayout.LayoutParams(dp(80), dp(80), Gravity.CENTER))
+            addView(thumb, FrameLayout.LayoutParams(dp(60), dp(60), Gravity.END or Gravity.CENTER_VERTICAL).apply { marginEnd = dp(36) })
         }
+        val modes = row(
+            chip("video", "Video") { isVideo = true; bind() },
+            chip("photo", "Photo") { isVideo = false; bind() }).apply { background = round(Color.rgb(31, 31, 31), 32) }
         setContentView(LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL; setBackgroundColor(Color.BLACK); fitsSystemWindows = true
+            gravity = Gravity.CENTER_HORIZONTAL
             addView(top); addView(status)
-            addView(preview, LinearLayout.LayoutParams(-1, 0, 1f))
-            addView(zooms); addView(modes); addView(controls, LinearLayout.LayoutParams(-1, dp(100)))
+            addView(stage, LinearLayout.LayoutParams(-1, 0, 1f))
+            addView(controls, LinearLayout.LayoutParams(-1, dp(112)))
+            addView(modes, LinearLayout.LayoutParams(-2, -2).apply { bottomMargin = dp(12) })
         })
         gestures()
         getPreferences(MODE_PRIVATE).getString("last", null)?.let { showThumb(Uri.parse(it)) }
@@ -170,6 +193,9 @@ class MainActivity : ComponentActivity() {
     private fun bind() {
         if (!::provider.isInitialized) return
         zoomAnim?.cancel()
+        // Hold the last frame while the camera restarts, then cross-fade
+        preview.bitmap?.let { freeze.setImageBitmap(it); freeze.alpha = 1f; freeze.visibility = View.VISIBLE }
+        camera?.cameraInfo?.zoomState?.removeObservers(this)
         provider.unbindAll(); photo = null; video = null
         var selector = if (front) CameraSelector.DEFAULT_FRONT_CAMERA else CameraSelector.DEFAULT_BACK_CAMERA
         var note = ""
@@ -223,6 +249,10 @@ class MainActivity : ComponentActivity() {
                         CaptureRequest.NOISE_REDUCTION_MODE, CaptureRequest.NOISE_REDUCTION_MODE_HIGH_QUALITY)
                 }
                 photo = still.build()
+                // 60 fps viewfinder in good light, where the camera allows it
+                if (!night) info.supportedFrameRateRanges.filter { it.upper == 60 }.maxByOrNull { it.lower }?.let {
+                    Camera2Interop.Extender(p).setCaptureRequestOption(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, it)
+                }
                 val pv = p.build().also { it.surfaceProvider = preview.surfaceProvider }
                 camera = provider.bindToLifecycle(this, selector, pv, photo)
                 // Drop a vendor mode that would block the ultrawide (night mode stays until 0.6x is picked)
@@ -243,6 +273,7 @@ class MainActivity : ComponentActivity() {
             }
         } catch (e: Exception) { note = "This mode isn't supported. Try 1080p, 30 fps or stability off" }
         status.text = note
+        camera?.cameraInfo?.zoomState?.observe(this) { showZoom(it) }
         refresh()
     }
 
@@ -259,20 +290,51 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun refresh() {
-        chips["photo"]?.setTextColor(if (isVideo) Color.WHITE else yellow)
-        chips["video"]?.setTextColor(if (isVideo) yellow else Color.WHITE)
+        select("photo", !isVideo); select("video", isVideo)
         chips["night"]?.text = if (nightAuto) "Night Auto" else "Night Off"
         chips["night"]?.visibility = if (isVideo) View.GONE else View.VISIBLE
         chips["res"]?.text = if (uhd) "4K" else "HD"
         chips["fps"]?.text = "$fps"
-        chips["stab"]?.setTextColor(if (stable) yellow else Color.WHITE)
+        select("stab", stable)
         listOf("res", "fps", "stab").forEach { chips[it]?.visibility = if (isVideo) View.VISIBLE else View.GONE }
         val z = camera?.cameraInfo?.zoomState?.value
         zoomSteps.forEach {
             val l = z?.let(::zoomLimits)
             chips["z$it"]?.visibility = if (l != null && (if (it < 1f) plainMin < 0.95f else it <= l.second)) View.VISIBLE else View.GONE
         }
-        shutter.background = round(if (isVideo) Color.rgb(255, 59, 48) else Color.WHITE, if (recording != null) 14 else 40, 4)
+        val core = round(if (isVideo) Color.rgb(234, 67, 53) else Color.WHITE, if (recording != null) 8 else 40)
+        val inset = dp(if (recording != null) 24 else 8)
+        shutter.background = android.graphics.drawable.LayerDrawable(
+            arrayOf(round(Color.TRANSPARENT, 40, 4), core)).apply { setLayerInset(1, inset, inset, inset, inset) }
+    }
+
+    private fun select(key: String, on: Boolean) {
+        chips[key]?.setTextColor(if (on) Color.rgb(6, 46, 111) else Color.WHITE)
+        chips[key]?.background = round(if (on) accent else Color.argb(150, 44, 44, 46), 24)
+    }
+
+    private fun showZoom(z: ZoomState) {
+        val (lo, hi) = zoomLimits(z)
+        dial.update(z.zoomRatio, if (isVideo) lo else minOf(lo, plainMin), hi)
+        val active = zoomSteps.lastOrNull { z.zoomRatio >= it - 0.05f } ?: zoomSteps.first()
+        zoomSteps.forEach { select("z$it", it == active) }
+    }
+
+    private fun showDial() {
+        dial.visibility = View.VISIBLE
+        dial.removeCallbacks(hideDial); dial.postDelayed(hideDial, 2500)
+    }
+
+    // Shared by pinch and dial
+    private fun setZoom(ratio: Float) {
+        zoomAnim?.cancel()
+        var z = camera?.cameraInfo?.zoomState?.value ?: return
+        if (!isVideo && ratio < 1f && z.minZoomRatio > plainMin + 0.05f) {
+            wide = true; bind()
+            z = camera?.cameraInfo?.zoomState?.value ?: return
+        }
+        val (lo, hi) = zoomLimits(z)
+        camera?.cameraControl?.setZoomRatio(ratio.coerceIn(lo, maxOf(lo, hi)))
     }
 
     private fun zoomTo(target: Float) {
@@ -299,8 +361,8 @@ class MainActivity : ComponentActivity() {
         val pinch = ScaleGestureDetector(this, object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
             override fun onScale(d: ScaleGestureDetector): Boolean {
                 val z = camera?.cameraInfo?.zoomState?.value ?: return true
-                zoomAnim?.cancel()
-                camera?.cameraControl?.setZoomRatio((z.zoomRatio * d.scaleFactor).coerceIn(zoomLimits(z).first, zoomLimits(z).second))
+                showDial()
+                setZoom(z.zoomRatio * d.scaleFactor)
                 return true
             }
         })
